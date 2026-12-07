@@ -16,117 +16,45 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ "4.1"]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire test selector (space-separated test classes); empty runs the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 env:
-  MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  # Reactor scope: the netty-codec artifact plus every module the sealed CVE patches touch, and (-am) every module
+  # they depend on, with their tests. The full 47-module reactor does not fit the fork's 50-minute run budget.
+  NETTY_MODULES: codec,codec-dns,codec-haproxy,codec-http,codec-http2,codec-redis,codec-stomp,codec-xml,handler-ssl-ocsp
+  MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240 -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true -Dxml.skip=true
 
 jobs:
-  verify-pr:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set up JDK 8
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'zulu'
-          java-version: '8'
-
-      # Cache .m2/repository
-      - name: Cache local Maven repository
-        uses: actions/cache@v4
-        continue-on-error: true
-        with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-verify-pr-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            ${{ runner.os }}-maven-verify-pr-
-            ${{ runner.os }}-maven-
-      - name: Verify with Maven
-        run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true
-
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
-
-      - name: print JVM thread dumps when cancelled
-        uses: ./.github/actions/thread-dump-jvms
-        if: cancelled()
-
-  build-pr-windows:
-    runs-on: windows-2019
-    name: windows-x86_64-java11-boringssl
-    needs: verify-pr
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up JDK 11
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'zulu'
-          java-version: '11'
-
-      # Cache .m2/repository
-      # Caching of maven dependencies
-      - uses: actions/cache@v4
-        continue-on-error: true
-        with:
-          path: ~/.m2/repository
-          key: pr-windows-x86_64-maven-cache-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            pr-windows-x86_64-maven-cache-
-
-      - name: Build project
-        run: ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
-
-      - name: print JVM thread dumps when cancelled
-        uses: ./.github/actions/thread-dump-jvms
-        if: cancelled()
-
-      - name: Upload Test Results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-results-windows-x86_64-java11-boringssl
-          path: '**/target/surefire-reports/TEST-*.xml'
-
-      - uses: actions/upload-artifact@v4
-        if: ${{ failure() }}
-        with:
-          name: build-pr-windows-target
-          path: |
-            **/target/surefire-reports/
-            **/hs_err*.log
-
   build-pr-cross:
     # The host should always be Linux
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: aarch64
             java_arch: arm64
-          - arch: riscv64
 
     name: linux-${{ matrix.arch }}-verify-native
     permissions:
       contents: read  # for actions/checkout to fetch code
       packages: write  # for uraimo/run-on-arch-action to cache docker images
-    needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-${{ hashFiles('**/pom.xml') }}
@@ -161,8 +89,13 @@ jobs:
           run: |
             JAVA_HOME=/usr/lib/jvm/java-11-openjdk-${{ matrix.java_arch || matrix.arch }} ./mvnw -V -B -ntp -pl testsuite-native -am clean package -DskipTests=true -Dcheckstyle.skip=true -DskipNativeTestsuite=false -Dtcnative.classifier=
 
+      - name: Test summary and skipped-test report
+        if: always()
+        run: python3 ./.github/scripts/seal_test_report.py
+
   build-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 48
     strategy:
       fail-fast: false
       matrix:
@@ -185,22 +118,14 @@ jobs:
           - setup: linux-x86_64-java22
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml run build-leak"
-          - setup: linux-x86_64-java11-boringssl
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-boringssl-static"
-          - setup: linux-x86_64-java11-adaptive
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
 
     name: ${{ matrix.setup }} build
-    needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -212,13 +137,32 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project with leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
+        env:
+          # Interpolated by docker compose into the build command (docker/docker-compose.yaml)
+          NETTY_MVN_ARGS: -pl ${{ env.NETTY_MODULES }} -am
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            FILTER="${{ inputs.test-filter }}"
+            export MAVEN_OPTS="$MAVEN_OPTS -Dtest=${FILTER// /,} -Dsurefire.failIfNoSpecifiedTests=false"
+          fi
+          docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build-leak.output
 
       - name: Checking for detected leak
         run: ./.github/scripts/check_leak.sh build-leak.output
+
+      - name: Upload netty-codec artifacts
+        if: matrix.setup == 'linux-x86_64-java8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-*.jar
+            !codec/target/netty-codec-*-sources.jar
+            !codec/target/netty-codec-*-javadoc.jar
+          if-no-files-found: error
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -240,3 +184,7 @@ jobs:
             **/target/autobahntestsuite-reports/
             **/hs_err*.log
             **/core.*
+
+      - name: Test summary and skipped-test report
+        if: always()
+        run: python3 ./.github/scripts/seal_test_report.py

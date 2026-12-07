@@ -15,44 +15,53 @@
  */
 package io.netty.handler.ssl.ocsp;
 
+import io.netty.channel.Channel;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.handler.ssl.ocsp.OcspTestUtil.CertAndKey;
+import io.netty.resolver.dns.DnsNameResolver;
 import io.netty.util.concurrent.Promise;
 import org.bouncycastle.cert.ocsp.BasicOCSPResp;
 import org.junit.jupiter.api.Test;
 
-import javax.net.ssl.HttpsURLConnection;
-import java.io.IOException;
-import java.net.URL;
-import java.security.cert.X509Certificate;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static io.netty.handler.ssl.ocsp.OcspServerCertificateValidator.createDefaultResolver;
+import static io.netty.handler.ssl.ocsp.OcspTestUtil.buildCertificate;
+import static io.netty.handler.ssl.ocsp.OcspTestUtil.ocspUrlExtension;
+import static io.netty.handler.ssl.ocsp.OcspTestUtil.startOcspResponder;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 class OcspClientTest {
 
     @Test
-    void simpleOcspQueryTest() throws IOException, ExecutionException, InterruptedException {
-        HttpsURLConnection httpsConnection = null;
+    void simpleOcspQueryTest() throws Exception {
+        CertAndKey caRoot = buildCertificate("CN=TrustedRootCA", true, null);
+
+        EventLoopGroup serverGroup = new NioEventLoopGroup(1);
         try {
-            URL url = new URL("https://netty.io");
-            httpsConnection = (HttpsURLConnection) url.openConnection();
-            httpsConnection.connect();
+            // Start a local OCSP responder so the test never leaves the loopback interface.
+            Channel server = startOcspResponder(serverGroup, caRoot);
+            try {
+                CertAndKey serverCert = buildCertificate("CN=TargetServer", false, caRoot,
+                        ocspUrlExtension(server));
 
-            // Pull server certificates for validation
-            X509Certificate[] certs = (X509Certificate[]) httpsConnection.getServerCertificates();
-            X509Certificate serverCert = certs[0];
-            X509Certificate certIssuer = certs[1];
+                DnsNameResolver resolver = createDefaultResolver(IoTransport.DEFAULT);
+                try {
+                    Promise<BasicOCSPResp> promise = OcspClient.query(serverCert.certificate, caRoot.certificate,
+                            true, IoTransport.DEFAULT, resolver);
+                    BasicOCSPResp basicOCSPResp = promise.get(10, TimeUnit.SECONDS);
 
-            Promise<BasicOCSPResp> promise = OcspClient.query(serverCert, certIssuer, false,
-                    IoTransport.DEFAULT, createDefaultResolver(IoTransport.DEFAULT));
-            BasicOCSPResp basicOCSPResp = promise.get();
-
-            // 'null' means certificate is valid
-            assertNull(basicOCSPResp.getResponses()[0].getCertStatus());
-        } finally {
-            if (httpsConnection != null) {
-                httpsConnection.disconnect();
+                    // 'null' means certificate is valid
+                    assertNull(basicOCSPResp.getResponses()[0].getCertStatus());
+                } finally {
+                    resolver.close();
+                }
+            } finally {
+                server.close().sync();
             }
+        } finally {
+            serverGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
         }
     }
 }
